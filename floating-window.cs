@@ -17,6 +17,8 @@ static class Native
     [DllImport("user32.dll")] public static extern int GetWindowRgn(IntPtr hWnd, IntPtr hRgn);
     [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int nLeft, int nTop, int nRight, int nBottom);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+    [DllImport("gdi32.dll")] public static extern int GetRgnBox(IntPtr hRgn, out RECT lprc);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 
 /// <summary>PictureBox with double buffering so the per-frame animation does not flicker.</summary>
@@ -336,8 +338,33 @@ static class Program
         {
             IntPtr probe = Native.CreateRectRgn(0, 0, 0, 0);
             int type = Native.GetWindowRgn(form.Handle, probe);
+            bool empty;
+            if (type == 1)
+            {
+                // NULLREGION: the window keeps a valid rectangle but paints nothing.
+                empty = true;
+            }
+            else if (type == 2 || type == 3)
+            {
+                // SIMPLE / COMPLEX: the region is real only while its box has area.
+                // A rounded-rectangle path can survive with an empty box after a
+                // DPI or session change, and that hides the window for good.
+                Native.RECT box;
+                empty = Native.GetRgnBox(probe, out box) == 0
+                    || box.Right - box.Left < 8
+                    || box.Bottom - box.Top < 8;
+            }
+            else
+            {
+                // ERROR: no region at all; rebuild so the rounded corners return.
+                empty = true;
+            }
             Native.DeleteObject(probe);
-            if (type == 0) UpdateRegion();
+            if (empty)
+            {
+                UpdateRegion();
+                form.Invalidate();
+            }
         }
         catch
         {
