@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Completion traffic light",
-    "description": "Shows red, amber, or green under the composer for the current session: working, waiting for you, or finished."
+    "description": "Red, amber or green under the composer for the current session; click to jump to the waiting session (or the first running one). On Windows a floating window mirrors it, takes a background picture from its right-click menu, remembers its position and collapses when idle."
   }
 }
