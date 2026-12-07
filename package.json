@@ -1,6 +1,6 @@
 {
   "name": "dsh-completion-traffic-light",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "A traffic light under the composer plus a floating window on the desktop: red while a task runs, amber when a session waits for you, green when it finishes. Click either light to jump to the waiting session (or the first running one); right-click the desktop window to choose a background picture, and it remembers its position and collapses when idle.",
   "author": "LuckYur",
   "repository": {
