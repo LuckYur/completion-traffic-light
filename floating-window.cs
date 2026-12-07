@@ -73,6 +73,7 @@ static class Program
 
     static string stateFile;
     static string positionFile;
+    static string logPath;
     static int parentPid;
 
     static string current = "idle";
@@ -83,6 +84,8 @@ static class Program
     static bool collapsed;
     static int dragX;
     static int dragY;
+    static int homeX = int.MinValue;
+    static int homeY = int.MinValue;
     static int ticks;
     static string lastVisual = string.Empty;
     static string lastTip = string.Empty;
@@ -110,6 +113,7 @@ static class Program
             else if (args[i] == "-State") snapshotState = args[i + 1];
             else if (args[i] == "-Phase") double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out snapshotPhase);
         }
+        if (Array.IndexOf(args, "-Collapsed") >= 0) collapsed = true;
 
         // Without this flag Windows bitmap-stretches the window on a scaled display,
         // which turns the rounded corners and the text into a blurry mess.
@@ -131,7 +135,11 @@ static class Program
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         BuildUi();
+        Log("start pid=" + Process.GetCurrentProcess().Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            + " state=" + current + " backend=" + (parentPid > 0 ? "host" : "standalone")
+            + " background=" + (background != null ? "yes" : "no"));
         Application.Run(form);
+        Log("exit");
     }
 
     static void BuildUi()
@@ -162,6 +170,8 @@ static class Program
             form.Top = area.Bottom - WindowHeight - 24;
         }
         KeepOnScreen();
+        homeX = form.Left;
+        homeY = form.Top;
 
         picture = new BufferedPicture();
         picture.Dock = DockStyle.Fill;
@@ -173,6 +183,9 @@ static class Program
         tooltip.InitialDelay = 600;
         tooltip.ReshowDelay = 200;
         tooltip.AutoPopDelay = 8000;
+        // Without this the tooltip only shows while the window owns the foreground,
+        // and this window is topmost but never activated.
+        tooltip.ShowAlways = true;
 
         UpdateRegion();
 
@@ -279,6 +292,7 @@ static class Program
         moved = false;
         dragX = e.X;
         dragY = e.Y;
+        Log("mouse down " + e.X + "," + e.Y);
     }
 
     static void OnMouseMove(object sender, MouseEventArgs e)
@@ -294,17 +308,23 @@ static class Program
     static void OnMouseUp(object sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
-        bool wasDragging = dragging;
         dragging = false;
-        if (!wasDragging) return;
-        if (moved)
+        Log("mouse up " + e.X + "," + e.Y + " moved=" + moved);
+        if (!moved)
         {
-            KeepOnScreen();
-            SavePosition();
+            // A click without movement is the shortcut to the app window
+            ActivateApp();
             return;
         }
-        // A click without movement is the shortcut to the app window
-        ActivateApp();
+        KeepOnScreen();
+        if (!collapsed)
+        {
+            // Only the expanded card owns the home position; dragging the strip
+            // must not become the place it reopens at
+            homeX = form.Left;
+            homeY = form.Top;
+        }
+        SavePosition();
     }
 
     static void OnTick()
@@ -385,19 +405,41 @@ static class Program
         string visual = current + "|" + justDone + "|" + collapsed;
         if (visual == lastVisual) return;
         lastVisual = visual;
+        Log("visual " + visual + " at " + form.Left + "," + form.Top + " " + form.Width + "x" + form.Height);
         RenderFrame();
     }
 
     static void SetCollapsed(bool value)
     {
         if (collapsed == value) return;
-        collapsed = value;
         Rectangle screen = Screen.FromControl(form).WorkingArea;
-        int width = value ? CollapsedWidth : ExpandedWidth;
-        int top = form.Top;
-        if (top < screen.Top) top = screen.Top;
-        if (top + WindowHeight > screen.Bottom) top = screen.Bottom - WindowHeight;
-        form.SetBounds(screen.Right - width, top, width, WindowHeight);
+        if (value)
+        {
+            if (homeX == int.MinValue)
+            {
+                homeX = form.Left;
+                homeY = form.Top;
+            }
+            // Fold toward whichever edge is nearer: a card parked on the left must not
+            // jump to the right corner when it collapses
+            bool leftSide = form.Left + form.Width / 2 < screen.Left + screen.Width / 2;
+            int top = form.Top;
+            if (top < screen.Top) top = screen.Top;
+            if (top + WindowHeight > screen.Bottom) top = screen.Bottom - WindowHeight;
+            collapsed = true;
+            form.SetBounds(leftSide ? screen.Left : screen.Right - CollapsedWidth, top, CollapsedWidth, WindowHeight);
+        }
+        else
+        {
+            int left = homeX == int.MinValue ? screen.Right - ExpandedWidth : homeX;
+            int top = homeY == int.MinValue ? screen.Bottom - WindowHeight - 24 : homeY;
+            if (left < screen.Left) left = screen.Left;
+            if (left + ExpandedWidth > screen.Right) left = screen.Right - ExpandedWidth;
+            if (top < screen.Top) top = screen.Top;
+            if (top + WindowHeight > screen.Bottom) top = screen.Bottom - WindowHeight;
+            collapsed = false;
+            form.SetBounds(left, top, ExpandedWidth, WindowHeight);
+        }
         UpdateRegion();
         lastVisual = string.Empty;
         UpdateVisual();
@@ -452,6 +494,7 @@ static class Program
             Native.DeleteObject(probe);
             if (empty)
             {
+                Log("region was empty; rebuilt at " + form.Width + "x" + form.Height);
                 UpdateRegion();
                 form.Invalidate();
             }
@@ -491,8 +534,29 @@ static class Program
         }
     }
 
+    /// <summary>Append one line to the rolling window log; a full log starts over.</summary>
+    static void Log(string message)
+    {
+        try
+        {
+            if (logPath == null)
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-completion-traffic-light");
+                Directory.CreateDirectory(dir);
+                logPath = Path.Combine(dir, "window.log");
+            }
+            FileInfo info = new FileInfo(logPath);
+            if (info.Exists && info.Length > 64 * 1024) File.WriteAllText(logPath, string.Empty);
+            File.AppendAllText(logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + " " + message + Environment.NewLine);
+        }
+        catch
+        {
+        }
+    }
+
     static void ActivateApp()
     {
+        WriteOpenRequest();
         try
         {
             foreach (Process process in Process.GetProcessesByName("DeepSeek Harness"))
@@ -503,6 +567,21 @@ static class Program
                 Native.SetForegroundWindow(handle);
                 return;
             }
+        }
+        catch
+        {
+        }
+    }
+
+    /// <summary>The page polls for this marker and jumps to the waiting Session.</summary>
+    static void WriteOpenRequest()
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-completion-traffic-light");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "open-request.txt"), DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(System.Globalization.CultureInfo.InvariantCulture));
+            Log("click -> open request");
         }
         catch
         {
@@ -549,7 +628,9 @@ static class Program
         try
         {
             if (positionFile == null) return;
-            File.WriteAllText(positionFile, form.Left.ToString() + "," + form.Top.ToString());
+            int x = homeX == int.MinValue ? form.Left : homeX;
+            int y = homeY == int.MinValue ? form.Top : homeY;
+            File.WriteAllText(positionFile, x.ToString() + "," + y.ToString());
         }
         catch
         {
@@ -561,9 +642,18 @@ static class Program
         try
         {
             Rectangle area = Screen.PrimaryScreen.WorkingArea;
-            form.Left = area.Right - (collapsed ? CollapsedWidth : ExpandedWidth);
-            form.Top = area.Bottom - WindowHeight - 24;
+            homeX = area.Right - ExpandedWidth;
+            homeY = area.Bottom - WindowHeight - 24;
+            if (collapsed)
+            {
+                form.SetBounds(area.Right - CollapsedWidth, homeY, CollapsedWidth, WindowHeight);
+            }
+            else
+            {
+                form.SetBounds(homeX, homeY, ExpandedWidth, WindowHeight);
+            }
             KeepOnScreen();
+            UpdateRegion();
             SavePosition();
             lastVisual = string.Empty;
             UpdateVisual();
@@ -741,6 +831,23 @@ static class Program
     }
 
     /// <summary>Static card: the chosen picture (or a vertical gradient), highlight and 1px inner edge.</summary>
+    /// <summary>Perceived brightness of the painted picture, 0 for black and 1 for white.</summary>
+    static double AverageLuma(Bitmap bmp, int w, int h)
+    {
+        long sum = 0;
+        int n = 0;
+        for (int y = 2; y < h - 2; y += 2)
+        {
+            for (int x = 2; x < w - 2; x += 2)
+            {
+                Color c = bmp.GetPixel(x, y);
+                sum += (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                n++;
+            }
+        }
+        return n == 0 ? 0.5 : (double)sum / n / 255.0;
+    }
+
     static Bitmap NewBackground(int w, int h)
     {
         Bitmap bmp = new Bitmap(w, h);
@@ -760,17 +867,29 @@ static class Program
             g.SetClip(cardPath);
             if (background != null)
             {
-                // Cover-fit: fill the card, crop the overflow, keep the aspect ratio
-                double scale = Math.Max((double)w / background.Width, (double)h / background.Height);
+                // Cover-fit against the expanded card, so a collapsed strip shows the very
+                // same slice of the picture instead of a different crop of it
+                double boxWidth = collapsed ? ExpandedWidth : w;
+                double scale = Math.Max(boxWidth / background.Width, (double)h / background.Height);
                 int dw = (int)Math.Ceiling(background.Width * scale);
                 int dh = (int)Math.Ceiling(background.Height * scale);
+                int ox = (int)((boxWidth - dw) / 2) - (collapsed ? ExpandedWidth - w : 0);
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.DrawImage(background, new Rectangle((w - dw) / 2, (h - dh) / 2, dw, dh));
+                g.DrawImage(background, new Rectangle(ox, (h - dh) / 2, dw, dh));
 
-                // A dark veil keeps the three lights and the label legible on any picture:
-                // darker on the left where the lights sit, lighter towards the label
-                using (LinearGradientBrush veil = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(2, w), Math.Max(2, h)), Color.FromArgb(190, 8, 11, 18), Color.FromArgb(120, 8, 11, 18), 0f))
+                // Adaptive veil: a bright picture needs a heavier tint, a dark one only a thin
+                // wash, so the three lights and the label keep their contrast on either end.
+                double luma = AverageLuma(bmp, w, h);
+                int veilLeft = 150 + (int)(luma * 85);
+                int veilRight = 92 + (int)(luma * 82);
+                if (collapsed)
+                {
+                    // The strip covers the right end of the expanded card, which carries the
+                    // lighter side of the ramp; keeping that value avoids a darker strip.
+                    veilLeft = veilRight;
+                }
+                using (LinearGradientBrush veil = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(2, w), Math.Max(2, h)), Color.FromArgb(veilLeft, 8, 11, 18), Color.FromArgb(veilRight, 8, 11, 18), 0f))
                     g.FillRectangle(veil, 0, 0, w, h);
             }
             else
@@ -796,14 +915,13 @@ static class Program
         return bmp;
     }
 
-    static void DrawLight(Graphics g, int cx, int cy, Color color, bool active, double glow)
+    static void DrawLight(Graphics g, int cx, int cy, Color color, bool active, double glow, int radius = 7)
     {
-        const int radius = 7;
         if (!active)
         {
             // A picture behind the card needs a firmer eye than a plain gradient does
             int fill = background != null ? 96 : dimLightAlpha;
-            int ring = background != null ? 84 : dimEdge.A;
+            int ring = background != null ? 112 : dimEdge.A;
             using (SolidBrush dim = new SolidBrush(Color.FromArgb(fill, color)))
                 g.FillEllipse(dim, cx - radius, cy - radius, radius * 2, radius * 2);
             using (Pen edge = new Pen(Color.FromArgb(ring, dimEdge)))
@@ -811,7 +929,8 @@ static class Program
             return;
         }
 
-        int[] radii = new int[] { 20, 15, 11 };
+        double factor = radius / 7.0;
+        int[] radii = new int[] { (int)(20 * factor), (int)(15 * factor), (int)(11 * factor) };
         int[] alphas = new int[] { 18, 38, 58 };
         for (int i = 0; i < radii.Length; i++)
         {
@@ -855,9 +974,8 @@ static class Program
 
     static void RenderSnapshot(string path, int scale)
     {
-        int w = ExpandedWidth;
+        int w = collapsed ? CollapsedWidth : ExpandedWidth;
         int h = WindowHeight;
-        collapsed = false;
         snapshotMode = true;
         bgCache = NewBackground(w, h);
         using (Bitmap bmp = new Bitmap(w * scale, h * scale))
@@ -887,15 +1005,19 @@ static class Program
 
         if (collapsed)
         {
+            // The strip is the right end of the card: keep the dot small so the picture
+            // behind it still reads instead of being washed out by a full-size light
             double glow = (state == "running" || state == "waiting") ? breath : 0.85;
-            DrawLight(g, w / 2, h / 2, color, state != "idle", glow);
+            DrawLight(g, w / 2, h / 2, color, state != "idle", glow * 0.7, 5);
             return;
         }
 
         // A soft band in the state colour sweeps across the card
         if ((state == "running" || state == "waiting") && cardPath != null)
         {
-            double sweep = (phase * 0.5) % 1.0;
+            // One full pass per animation cycle: the band starts fully off the left
+            // edge and ends fully off the right one, so it really crosses the card
+            double sweep = phase % 1.0;
             int bandW = 52;
             int bx = (int)(-bandW + sweep * (w + bandW * 2));
             Rectangle bandRect = new Rectangle(bx, 0, bandW, h);
@@ -958,12 +1080,9 @@ static class Program
         using (Font font = new Font("Microsoft YaHei UI", 9f))
         using (SolidBrush brush = new SolidBrush(Color.FromArgb(labelAlpha, textColor)))
         {
-            // A soft drop shadow keeps the label readable on a busy picture
-            if (background != null)
-            {
-                using (SolidBrush shadow = new SolidBrush(Color.FromArgb(labelAlpha * 3 / 4, 0, 0, 0)))
-                    g.DrawString(StateLabel(state), font, shadow, 95, 13);
-            }
+            // A solid drop shadow keeps the label readable on any picture brightness
+            using (SolidBrush shadow = new SolidBrush(Color.FromArgb(labelAlpha, 0, 0, 0)))
+                g.DrawString(StateLabel(state), font, shadow, 95, 13);
             g.DrawString(StateLabel(state), font, brush, 94, 12);
         }
 
