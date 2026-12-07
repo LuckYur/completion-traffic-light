@@ -6,6 +6,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 static class Native
 {
@@ -18,6 +19,7 @@ static class Native
     [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int nLeft, int nTop, int nRight, int nBottom);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
     [DllImport("gdi32.dll")] public static extern int GetRgnBox(IntPtr hRgn, out RECT lprc);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 
@@ -37,38 +39,56 @@ sealed class BufferedPicture : PictureBox
 static class Program
 {
     const int ExpandedWidth = 150;
-    const int CollapsedWidth = 14;
+    const int CollapsedWidth = 22;
     const int WindowHeight = 42;
     const int IdleCollapseDelay = 2500;
     const double WindowOpacity = 0.92;
+    const int ClickSlop = 4;
 
     static readonly Color Red = Color.FromArgb(255, 77, 79);
     static readonly Color Amber = Color.FromArgb(255, 176, 32);
     static readonly Color Green = Color.FromArgb(34, 197, 94);
     static readonly Color IdleColor = Color.FromArgb(122, 128, 144);
-    static readonly Color CardColor = Color.FromArgb(31, 36, 48);
+
+    static Color cardTop = Color.FromArgb(255, 30, 35, 48);
+    static Color cardBottom = Color.FromArgb(255, 13, 16, 23);
+    static Color textColor = Color.FromArgb(245, 232, 236, 245);
+    static Color edgeColor = Color.FromArgb(26, 255, 255, 255);
+    static Color dimEdge = Color.FromArgb(46, 255, 255, 255);
+    static Color shineColor = Color.FromArgb(140, 255, 255, 255);
+    static int highlightAlpha = 16;
+    static int sweepAlpha = 60;
+    static int dimLightAlpha = 58;
+    static double windowOpacity = 0.92;
+    static bool lightTheme;
 
     static Form form;
     static BufferedPicture picture;
+    static ToolTip tooltip;
     static Timer animTimer;
     static Timer tickTimer;
     static FileSystemWatcher watcher;
     static int watchPending;
 
     static string stateFile;
+    static string positionFile;
     static int parentPid;
 
     static string current = "idle";
     static long flashUntil;
     static bool dragging;
+    static bool moved;
     static bool hover;
     static bool collapsed;
     static int dragX;
     static int dragY;
     static int ticks;
     static string lastVisual = string.Empty;
+    static string lastTip = string.Empty;
     static long idleSince;
     static double animPhase;
+    static int runs;
+    static int waits;
     static Bitmap bgCache;
     static string bgKey = string.Empty;
     static Bitmap frame;
@@ -80,6 +100,7 @@ static class Program
     {
         string snapshotPath = null;
         string snapshotState = "running";
+        string snapshotTheme = null;
         double snapshotPhase = 0.15;
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -87,18 +108,29 @@ static class Program
             else if (args[i] == "-ParentPid") int.TryParse(args[i + 1], out parentPid);
             else if (args[i] == "-Snapshot") snapshotPath = args[i + 1];
             else if (args[i] == "-State") snapshotState = args[i + 1];
+            else if (args[i] == "-Theme") snapshotTheme = args[i + 1];
             else if (args[i] == "-Phase") double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out snapshotPhase);
         }
+
+        // Without this flag Windows bitmap-stretches the window on a scaled display,
+        // which turns the rounded corners and the text into a blurry mess.
+        try { Native.SetProcessDPIAware(); } catch { }
 
         if (!string.IsNullOrEmpty(snapshotPath))
         {
             current = snapshotState;
             animPhase = snapshotPhase;
+            if (snapshotTheme == "light") lightTheme = true;
+            else if (snapshotTheme == "dark") lightTheme = false;
+            else lightTheme = ReadLightTheme();
+            ApplyPalette();
             RenderSnapshot(snapshotPath, 3);
             return;
         }
 
         if (string.IsNullOrEmpty(stateFile)) return;
+        lightTheme = ReadLightTheme();
+        ApplyPalette();
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -108,42 +140,61 @@ static class Program
 
     static void BuildUi()
     {
+        positionFile = PositionFile();
+
         form = new Form();
         form.FormBorderStyle = FormBorderStyle.None;
         form.StartPosition = FormStartPosition.Manual;
         form.TopMost = true;
         form.ShowInTaskbar = false;
-        form.BackColor = CardColor;
-        form.Opacity = WindowOpacity;
+        form.BackColor = cardBottom;
+        form.Opacity = windowOpacity;
         form.Width = ExpandedWidth;
         form.Height = WindowHeight;
 
-        Rectangle area = Screen.PrimaryScreen.WorkingArea;
-        form.Left = area.Right - ExpandedWidth;
-        form.Top = area.Bottom - WindowHeight - 24;
+        int savedX;
+        int savedY;
+        if (LoadPosition(out savedX, out savedY))
+        {
+            form.Left = savedX;
+            form.Top = savedY;
+        }
+        else
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            form.Left = area.Right - ExpandedWidth;
+            form.Top = area.Bottom - WindowHeight - 24;
+        }
+        KeepOnScreen();
 
         picture = new BufferedPicture();
         picture.Dock = DockStyle.Fill;
-        picture.BackColor = CardColor;
+        picture.BackColor = cardBottom;
         picture.SizeMode = PictureBoxSizeMode.Normal;
         form.Controls.Add(picture);
+
+        tooltip = new ToolTip();
+        tooltip.InitialDelay = 600;
+        tooltip.ReshowDelay = 200;
+        tooltip.AutoPopDelay = 8000;
 
         UpdateRegion();
 
         picture.MouseDown += OnMouseDown;
         picture.MouseMove += OnMouseMove;
-        picture.MouseUp += (s, e) => dragging = false;
+        picture.MouseUp += OnMouseUp;
         picture.MouseEnter += (s, e) =>
         {
             hover = true;
             if (collapsed) SetCollapsed(false);
         };
-        picture.MouseLeave += (s, e) => hover = false;
+        picture.MouseLeave += (s, e) => { hover = false; moved = false; dragging = false; };
         picture.DoubleClick += (s, e) => ActivateApp();
 
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add("回到 DeepSeek Harness", null, (s, e) => ActivateApp());
         menu.Items.Add("重新显示", null, (s, e) => Reload());
+        menu.Items.Add("重置位置", null, (s, e) => ResetPosition());
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("关闭红绿灯", null, (s, e) => form.Close());
         picture.ContextMenuStrip = menu;
@@ -226,6 +277,7 @@ static class Program
     {
         if (e.Button != MouseButtons.Left) return;
         dragging = true;
+        moved = false;
         dragX = e.X;
         dragY = e.Y;
     }
@@ -233,8 +285,27 @@ static class Program
     static void OnMouseMove(object sender, MouseEventArgs e)
     {
         if (!dragging) return;
-        form.Left = form.Left + (e.X - dragX);
-        form.Top = form.Top + (e.Y - dragY);
+        int dx = e.X - dragX;
+        int dy = e.Y - dragY;
+        if (Math.Abs(dx) + Math.Abs(dy) > ClickSlop) moved = true;
+        form.Left = form.Left + dx;
+        form.Top = form.Top + dy;
+    }
+
+    static void OnMouseUp(object sender, MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) return;
+        bool wasDragging = dragging;
+        dragging = false;
+        if (!wasDragging) return;
+        if (moved)
+        {
+            KeepOnScreen();
+            SavePosition();
+            return;
+        }
+        // A click without movement is the shortcut to the app window
+        ActivateApp();
     }
 
     static void OnTick()
@@ -257,6 +328,8 @@ static class Program
 
         LightState next = ReadState();
         if (next.State != current) current = next.State;
+        runs = next.Runs;
+        waits = next.Waits;
         if (next.State == "done" && next.At > 0 && next.At + 8000 > flashUntil) flashUntil = next.At + 8000;
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -272,6 +345,18 @@ static class Program
             if (!hover && !collapsed && now - idleSince > IdleCollapseDelay) SetCollapsed(true);
         }
 
+        // The theme can change while the window stays open (light/dark switch)
+        bool light = ReadLightTheme();
+        if (light != lightTheme)
+        {
+            lightTheme = light;
+            ApplyPalette();
+            bgCache = null;
+            bgKey = string.Empty;
+            lastVisual = string.Empty;
+        }
+
+        UpdateTooltip();
         UpdateVisual();
         RepairRegionIfEmpty();
 
@@ -289,6 +374,23 @@ static class Program
         }
     }
 
+    static void UpdateTooltip()
+    {
+        string tip;
+        if (current == "running")
+            tip = runs > 0 ? "深求：" + runs + " 个会话运行中" : "深求：运行中";
+        else if (current == "waiting")
+            tip = waits > 0 ? "深求：" + waits + " 个会话等待你处理" : "深求：等待你处理";
+        else if (current == "done")
+            tip = "深求：已全部完成";
+        else
+            tip = "深求：空闲";
+        tip += "\n单击回到 DeepSeek Harness";
+        if (tip == lastTip) return;
+        lastTip = tip;
+        if (tooltip != null && picture != null) tooltip.SetToolTip(picture, tip);
+    }
+
     static void UpdateVisual()
     {
         bool justDone = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() < flashUntil;
@@ -302,7 +404,7 @@ static class Program
     {
         if (collapsed == value) return;
         collapsed = value;
-        Rectangle screen = Screen.PrimaryScreen.WorkingArea;
+        Rectangle screen = Screen.FromControl(form).WorkingArea;
         int width = value ? CollapsedWidth : ExpandedWidth;
         int top = form.Top;
         if (top < screen.Top) top = screen.Top;
@@ -419,10 +521,162 @@ static class Program
         }
     }
 
+    // ---- placement -------------------------------------------------------
+
+    static string PositionFile()
+    {
+        try
+        {
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-completion-traffic-light");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "window-pos.txt");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static bool LoadPosition(out int x, out int y)
+    {
+        x = 0;
+        y = 0;
+        try
+        {
+            if (positionFile == null || !File.Exists(positionFile)) return false;
+            string[] parts = File.ReadAllText(positionFile).Trim().Split(',');
+            if (parts.Length != 2) return false;
+            if (!int.TryParse(parts[0], out x)) return false;
+            if (!int.TryParse(parts[1], out y)) return false;
+            return IsOnScreen(x, y);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static void SavePosition()
+    {
+        try
+        {
+            if (positionFile == null) return;
+            File.WriteAllText(positionFile, form.Left.ToString() + "," + form.Top.ToString());
+        }
+        catch
+        {
+        }
+    }
+
+    static void ResetPosition()
+    {
+        try
+        {
+            Rectangle area = Screen.PrimaryScreen.WorkingArea;
+            form.Left = area.Right - (collapsed ? CollapsedWidth : ExpandedWidth);
+            form.Top = area.Bottom - WindowHeight - 24;
+            KeepOnScreen();
+            SavePosition();
+            lastVisual = string.Empty;
+            UpdateVisual();
+        }
+        catch
+        {
+        }
+    }
+
+    static bool IsOnScreen(int x, int y)
+    {
+        Rectangle probe = new Rectangle(x, y, ExpandedWidth, WindowHeight);
+        foreach (Screen screen in Screen.AllScreens)
+        {
+            Rectangle overlap = Rectangle.Intersect(screen.WorkingArea, probe);
+            if (overlap.Width > probe.Width / 2 && overlap.Height > probe.Height / 2) return true;
+        }
+        return false;
+    }
+
+    static void KeepOnScreen()
+    {
+        try
+        {
+            Screen target = Screen.FromRectangle(new Rectangle(form.Left, form.Top, form.Width, form.Height));
+            Rectangle area = target.WorkingArea;
+            if (form.Left < area.Left - form.Width + 24) form.Left = area.Left;
+            if (form.Top < area.Top - form.Height + 24) form.Top = area.Top;
+            if (form.Left > area.Right - 24) form.Left = area.Right - form.Width;
+            if (form.Top > area.Bottom - 24) form.Top = area.Bottom - form.Height;
+        }
+        catch
+        {
+        }
+    }
+
+    // ---- theme -----------------------------------------------------------
+
+    static bool ReadLightTheme()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"))
+            {
+                if (key == null) return false;
+                object value = key.GetValue("AppsUseLightTheme");
+                if (value is int) return (int)value != 0;
+            }
+        }
+        catch
+        {
+        }
+        return false;
+    }
+
+    static void ApplyPalette()
+    {
+        if (lightTheme)
+        {
+            cardTop = Color.FromArgb(255, 255, 255, 255);
+            cardBottom = Color.FromArgb(255, 236, 239, 246);
+            textColor = Color.FromArgb(245, 28, 34, 48);
+            edgeColor = Color.FromArgb(20, 0, 0, 0);
+            dimEdge = Color.FromArgb(36, 0, 0, 0);
+            shineColor = Color.FromArgb(200, 255, 255, 255);
+            highlightAlpha = 0;
+            sweepAlpha = 80;
+            dimLightAlpha = 82;
+            windowOpacity = 0.97;
+        }
+        else
+        {
+            cardTop = Color.FromArgb(255, 30, 35, 48);
+            cardBottom = Color.FromArgb(255, 13, 16, 23);
+            textColor = Color.FromArgb(245, 232, 236, 245);
+            edgeColor = Color.FromArgb(26, 255, 255, 255);
+            dimEdge = Color.FromArgb(46, 255, 255, 255);
+            shineColor = Color.FromArgb(140, 255, 255, 255);
+            highlightAlpha = 16;
+            sweepAlpha = 60;
+            dimLightAlpha = 58;
+            windowOpacity = WindowOpacity;
+        }
+        if (form != null)
+        {
+            form.BackColor = cardBottom;
+            form.Opacity = windowOpacity;
+        }
+        if (picture != null) picture.BackColor = cardBottom;
+        if (bgCache != null) { bgCache.Dispose(); bgCache = null; }
+        bgKey = string.Empty;
+    }
+
+    // ---- state -----------------------------------------------------------
+
     struct LightState
     {
         public string State;
         public long At;
+        public int Runs;
+        public int Waits;
     }
 
     static LightState ReadState()
@@ -430,22 +684,24 @@ static class Program
         LightState result;
         result.State = "idle";
         result.At = 0;
+        result.Runs = 0;
+        result.Waits = 0;
         try
         {
             if (!File.Exists(stateFile)) return result;
             string text = File.ReadAllText(stateFile).Trim();
             if (text.Length == 0) return result;
             int colon = text.IndexOf(':');
-            if (colon < 0)
+            string head = colon < 0 ? text : text.Substring(0, colon);
+            if (colon >= 0)
             {
-                result.State = text;
-            }
-            else
-            {
-                result.State = text.Substring(0, colon);
                 long at;
                 if (long.TryParse(text.Substring(colon + 1), out at)) result.At = at;
             }
+            string[] parts = head.Split('|');
+            if (parts.Length > 0) result.State = parts[0];
+            if (parts.Length > 1) int.TryParse(parts[1], out result.Runs);
+            if (parts.Length > 2) int.TryParse(parts[2], out result.Waits);
         }
         catch
         {
@@ -490,20 +746,23 @@ static class Program
             cardPath.CloseFigure();
 
             Rectangle rect = new Rectangle(0, 0, w, h);
-            using (LinearGradientBrush grad = new LinearGradientBrush(rect, Color.FromArgb(255, 30, 35, 48), Color.FromArgb(255, 13, 16, 23), 90f))
+            using (LinearGradientBrush grad = new LinearGradientBrush(rect, cardTop, cardBottom, 90f))
             {
                 // Clip then fill: painting a small brush over the whole path leaves a seam
                 g.SetClip(cardPath);
                 g.FillRectangle(grad, 0, 0, w, h);
             }
             int half = Math.Max(2, h / 2);
-            using (LinearGradientBrush hl = new LinearGradientBrush(new Rectangle(0, 0, w, half), Color.FromArgb(16, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
+            if (highlightAlpha > 0)
             {
-                g.SetClip(cardPath);
-                g.FillRectangle(hl, 0, 0, w, half);
+                using (LinearGradientBrush hl = new LinearGradientBrush(new Rectangle(0, 0, w, half), Color.FromArgb(highlightAlpha, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
+                {
+                    g.SetClip(cardPath);
+                    g.FillRectangle(hl, 0, 0, w, half);
+                }
             }
             g.ResetClip();
-            using (Pen pen = new Pen(Color.FromArgb(26, 255, 255, 255), 1f)) g.DrawPath(pen, cardPath);
+            using (Pen pen = new Pen(edgeColor, 1f)) g.DrawPath(pen, cardPath);
         }
         return bmp;
     }
@@ -513,9 +772,9 @@ static class Program
         const int radius = 7;
         if (!active)
         {
-            using (SolidBrush dim = new SolidBrush(Color.FromArgb(58, color)))
+            using (SolidBrush dim = new SolidBrush(Color.FromArgb(dimLightAlpha, color)))
                 g.FillEllipse(dim, cx - radius, cy - radius, radius * 2, radius * 2);
-            using (Pen edge = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
+            using (Pen edge = new Pen(dimEdge, 1f))
                 g.DrawEllipse(edge, cx - radius, cy - radius, radius * 2 - 1, radius * 2 - 1);
             return;
         }
@@ -532,7 +791,7 @@ static class Program
 
         using (SolidBrush body = new SolidBrush(color))
             g.FillEllipse(body, cx - radius, cy - radius, radius * 2, radius * 2);
-        using (SolidBrush shine = new SolidBrush(Color.FromArgb(140, 255, 255, 255)))
+        using (SolidBrush shine = new SolidBrush(shineColor))
             g.FillEllipse(shine, cx - radius + 2, cy - radius + 1, radius, 4);
     }
 
@@ -587,103 +846,104 @@ static class Program
         g.TextRenderingHint = snapshotMode ? TextRenderingHint.AntiAliasGridFit : TextRenderingHint.ClearTypeGridFit;
         g.DrawImageUnscaled(bgCache, 0, 0);
 
-            string state = current;
-            double phase = animPhase;
-            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            bool justDone = now < flashUntil;
-            double breath = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(phase * 2 * Math.PI));
-            Color color = StateColor(state);
+        string state = current;
+        double phase = animPhase;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        bool justDone = now < flashUntil;
+        double breath = 0.5 + 0.5 * (0.5 + 0.5 * Math.Sin(phase * 2 * Math.PI));
+        Color color = StateColor(state);
 
-            if (collapsed)
+        if (collapsed)
+        {
+            double glow = (state == "running" || state == "waiting") ? breath : 0.85;
+            DrawLight(g, w / 2, h / 2, color, state != "idle", glow);
+            return;
+        }
+
+        // A soft band in the state colour sweeps across the card
+        if ((state == "running" || state == "waiting") && cardPath != null)
+        {
+            double sweep = (phase * 0.5) % 1.0;
+            int bandW = 52;
+            int bx = (int)(-bandW + sweep * (w + bandW * 2));
+            Rectangle bandRect = new Rectangle(bx, 0, bandW, h);
+            Color clear = Color.FromArgb(0, color.R, color.G, color.B);
+            Color body = Color.FromArgb(sweepAlpha, color.R, color.G, color.B);
+            using (LinearGradientBrush band = new LinearGradientBrush(bandRect, clear, clear, 0f))
             {
-                double glow = (state == "running" || state == "waiting") ? breath : 0.85;
-                DrawLight(g, w / 2, h / 2, color, state != "idle", glow);
+                ColorBlend blend = new ColorBlend(3);
+                blend.Colors = new Color[] { clear, body, clear };
+                blend.Positions = new float[] { 0f, 0.5f, 1f };
+                band.InterpolationColors = blend;
+                g.SetClip(cardPath);
+                g.FillRectangle(band, bandRect);
+                g.ResetClip();
             }
-            else
+        }
+
+        double glowRunning = (state == "running") ? breath : 1.0;
+        double glowWaiting = (state == "waiting") ? breath : 1.0;
+        DrawLight(g, 20, 21, Red, state == "running", glowRunning);
+        DrawLight(g, 46, 21, Amber, state == "waiting", glowWaiting);
+        DrawLight(g, 72, 21, Green, state == "done", 1.0);
+
+        // Running: an arc orbiting the red light, with a three-step tail
+        if (state == "running")
+        {
+            float startAngle = (float)((phase * 360) % 360);
+            int[] lags = new int[] { 8, 16, 24 };
+            foreach (int lag in lags)
             {
-                // A soft band in the state colour sweeps across the card
-                if ((state == "running" || state == "waiting") && cardPath != null)
+                int tailAlpha = 130 - lag * 4;
+                using (Pen pen = new Pen(Color.FromArgb(tailAlpha, Red), 2f))
+                    g.DrawArc(pen, 20 - 11, 21 - 11, 22, 22, startAngle - lag, 10);
+            }
+            using (Pen pen = new Pen(Color.FromArgb(210, Red), 2f))
+                g.DrawArc(pen, 20 - 11, 21 - 11, 22, 22, startAngle, 100);
+        }
+
+        // Just finished: two ripples spreading out of the green light
+        if (justDone)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                double p = (phase * 1.5 + i * 0.5) % 1.0;
+                int rr = (int)(6 + p * 8);
+                int alpha = (int)((1 - p) * 140);
+                if (alpha <= 0) continue;
+                using (Pen pen = new Pen(Color.FromArgb(alpha, Green), 1.6f))
+                    g.DrawEllipse(pen, 72 - rr, 21 - rr, rr * 2, rr * 2);
+            }
+        }
+
+        // Accent bar in the state colour, then the label
+        using (SolidBrush bar = new SolidBrush(Color.FromArgb(200, color)))
+            g.FillRectangle(bar, 87, 16, 2, 10);
+
+        // The finished label fades once the first burst of attention is over
+        int labelAlpha = 245;
+        if (state == "done" && now > flashUntil) labelAlpha = 150;
+        using (Font font = new Font("Microsoft YaHei UI", 9f))
+        using (SolidBrush brush = new SolidBrush(Color.FromArgb(labelAlpha, textColor)))
+            g.DrawString(StateLabel(state), font, brush, 94, 12);
+
+        // Completion flash: the whole card glows green for a second
+        if (justDone && cardPath != null)
+        {
+            long flashAge = 8000 - (flashUntil - now);
+            if (flashAge < 1000)
+            {
+                int flashAlpha = (int)(52 * (1 - flashAge / 1000.0));
+                if (flashAlpha > 0)
                 {
-                    double sweep = (phase * 0.5) % 1.0;
-                    int bandW = 52;
-                    int bx = (int)(-bandW + sweep * (w + bandW * 2));
-                    Rectangle bandRect = new Rectangle(bx, 0, bandW, h);
-                    Color clear = Color.FromArgb(0, color.R, color.G, color.B);
-                    Color body = Color.FromArgb(60, color.R, color.G, color.B);
-                    using (LinearGradientBrush band = new LinearGradientBrush(bandRect, clear, clear, 0f))
+                    using (SolidBrush brush = new SolidBrush(Color.FromArgb(flashAlpha, Green)))
                     {
-                        ColorBlend blend = new ColorBlend(3);
-                        blend.Colors = new Color[] { clear, body, clear };
-                        blend.Positions = new float[] { 0f, 0.5f, 1f };
-                        band.InterpolationColors = blend;
                         g.SetClip(cardPath);
-                        g.FillRectangle(band, bandRect);
+                        g.FillRectangle(brush, 0, 0, w, h);
                         g.ResetClip();
                     }
                 }
-
-                double glowRunning = (state == "running") ? breath : 1.0;
-                double glowWaiting = (state == "waiting") ? breath : 1.0;
-                DrawLight(g, 20, 21, Red, state == "running", glowRunning);
-                DrawLight(g, 46, 21, Amber, state == "waiting", glowWaiting);
-                DrawLight(g, 72, 21, Green, state == "done", 1.0);
-
-                // Running: an arc orbiting the red light, with a three-step tail
-                if (state == "running")
-                {
-                    float startAngle = (float)((phase * 360) % 360);
-                    int[] lags = new int[] { 8, 16, 24 };
-                    foreach (int lag in lags)
-                    {
-                        int tailAlpha = 130 - lag * 4;
-                        using (Pen pen = new Pen(Color.FromArgb(tailAlpha, Red), 2f))
-                            g.DrawArc(pen, 20 - 11, 21 - 11, 22, 22, startAngle - lag, 10);
-                    }
-                    using (Pen pen = new Pen(Color.FromArgb(210, Red), 2f))
-                        g.DrawArc(pen, 20 - 11, 21 - 11, 22, 22, startAngle, 100);
-                }
-
-                // Just finished: two ripples spreading out of the green light
-                if (justDone)
-                {
-                    for (int i = 0; i < 2; i++)
-                    {
-                        double p = (phase * 1.5 + i * 0.5) % 1.0;
-                        int rr = (int)(6 + p * 8);
-                        int alpha = (int)((1 - p) * 140);
-                        if (alpha <= 0) continue;
-                        using (Pen pen = new Pen(Color.FromArgb(alpha, Green), 1.6f))
-                            g.DrawEllipse(pen, 72 - rr, 21 - rr, rr * 2, rr * 2);
-                    }
-                }
-
-                // Accent bar in the state colour, then the label
-                using (SolidBrush bar = new SolidBrush(Color.FromArgb(200, color)))
-                    g.FillRectangle(bar, 87, 16, 2, 10);
-
-                using (Font font = new Font("Microsoft YaHei UI", 9f))
-                using (SolidBrush brush = new SolidBrush(Color.FromArgb(245, 232, 236, 245)))
-                    g.DrawString(StateLabel(state), font, brush, 94, 12);
-
-                // Completion flash: the whole card glows green for a second
-                if (justDone && cardPath != null)
-                {
-                    long flashAge = 8000 - (flashUntil - now);
-                    if (flashAge < 1000)
-                    {
-                        int flashAlpha = (int)(52 * (1 - flashAge / 1000.0));
-                        if (flashAlpha > 0)
-                        {
-                            using (SolidBrush brush = new SolidBrush(Color.FromArgb(flashAlpha, Green)))
-                            {
-                                g.SetClip(cardPath);
-                                g.FillRectangle(brush, 0, 0, w, h);
-                                g.ResetClip();
-                            }
-                        }
-                    }
-                }
-
             }
+        }
     }
 }

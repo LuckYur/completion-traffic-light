@@ -36,14 +36,17 @@ dsh plugin add github:LuckYur/completion-traffic-light
 
 ## 窗外小窗（Windows 桌面端）
 
-- 默认贴在屏幕**右下角**，始终置顶
-- **空闲自动贴边收起**：没有任务在跑时，窗口收成一条 14px 宽的小指示条贴在右边（只显示一个状态点）；鼠标移上去展开，移开且仍空闲 2.5 秒后再收起来；任务一开始跑就自动展开
-- **拖动**：按住左键拖动
-- **透明度**：`floating-window.cs` 里的 `WindowOpacity`（`1.0` 完全不透明，默认 `0.92`，越小越透）
-- **双击 / 右键「回到 DeepSeek Harness」**：把主窗口叫回前台
+- 默认贴在屏幕**右下角**，始终置顶；拖动过之后会记住位置（`%LOCALAPPDATA%\dsh-completion-traffic-light\window-pos.txt`），换屏幕或坐标失效时自动回到右下角
+- **跟随系统浅色/深色**：浅色主题用白底深字，深色主题用原来的深色卡片；系统切换主题后窗口会自己重绘
+- **空闲自动贴边收起**：没有任务在跑时，窗口收成一条 22px 宽的小指示条贴在右边（只显示一个状态点）；鼠标移上去展开，移开且仍空闲 2.5 秒后再收起来；任务一开始跑就自动展开
+- **拖动**：按住左键拖动，松手即记住位置
+- **单击**：把 DeepSeek Harness 主窗口叫回前台
+- **悬停**：0.6 秒后显示提示，例如「深求：2 个会话运行中」
+- **右键菜单**：回到 DeepSeek Harness / 重新显示 / 重置位置 / 关闭红绿灯
+- **透明度**：`floating-window.cs` 里的 `WindowOpacity`（`1.0` 完全不透明，深色默认 `0.92`，浅色 `0.97`）
 - **右键「关闭红绿灯」**：关掉小窗；用这个菜单关闭是主动行为，不会再自动打开
 - **崩溃自愈**：小窗意外退出时 Host 按 1、2、4…秒指数退避自动重拉，稳定运行 30 秒后计数清零，不会因为反复重试而放弃
-- 小窗是编译好的 .NET exe：启动不到 1 秒，常驻内存约 35MB
+- 小窗是编译好的 .NET exe：声明了 DPI 感知（缩放屏幕下不会被拉伸模糊），启动不到 1 秒，常驻内存约 35MB
 - 宿主进程退出时小窗会自行关闭，不会留下孤儿窗口
 
 ## 配置
@@ -68,7 +71,7 @@ dsh plugin add github:LuckYur/completion-traffic-light
 | `cordis.patch.yml` | bundle 的插入行 |
 | `locale/*.json` | 插件管理里的标题/描述与灯的中英文文案 |
 
-小窗通过临时目录里的 `state.txt` 和 Host 通信（`running` / `waiting` / `done:<epoch-ms>` / `idle`），Host 退出时小窗检测不到父进程会自行退出。
+小窗通过临时目录里的 `state.txt` 和 Host 通信，内容是 `状态|运行中数量|等待中数量`（例如 `running|2|1`），`done` 时再追加 `:<epoch-ms>` 供完成动画计时；Host 退出时小窗检测不到父进程会自行退出。
 
 > 改 `floating-window.cs` 后要重新编译：`csc /nologo /target:winexe /codepage:65001 /optimize+ /out:floating-window.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll floating-window.cs`，用 Windows 自带的 .NET Framework 编译器（`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`）即可，不用装 SDK。
 >
@@ -77,4 +80,4 @@ dsh plugin add github:LuckYur/completion-traffic-light
 ## 已知限制
 
 - 窗外小窗只在 **Windows 桌面端**启动；web 版只有窗口内的灯。
-- 小窗位置不记忆，重启回到右下角。
+- 小窗位置只在同一块屏幕内有效；拔掉显示器后重启会回落到主屏右下角。

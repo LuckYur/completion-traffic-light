@@ -34,14 +34,17 @@ dsh plugin add github:LuckYur/completion-traffic-light
 
 ## Floating window (Windows desktop)
 
-- Sits in the **bottom-right corner**, always on top
-- **Collapses when idle**: with nothing running it shrinks to a 14 px strip on the right edge that only shows a status dot; hover expands it, and it collapses again 2.5 seconds after the pointer leaves; any running task expands it immediately
-- **Drag** it with the left mouse button
-- **Opacity**: `WindowOpacity` in `floating-window.cs` (`1.0` is fully opaque, the default is `0.92`)
-- **Double-click or "Back to DeepSeek Harness"**: bring the main window to the front
+- Sits in the **bottom-right corner**, always on top; once you drag it, it remembers where you put it (`%LOCALAPPDATA%\dsh-completion-traffic-light\window-pos.txt`) and falls back to the corner when that position is off-screen
+- **Follows the system light/dark theme**: a white card with dark text in light mode, the dark card in dark mode; switching themes repaints the window
+- **Collapses when idle**: with nothing running it shrinks to a 22 px strip on the right edge that only shows a status dot; hover expands it, and it collapses again 2.5 seconds after the pointer leaves; any running task expands it immediately
+- **Drag** it with the left mouse button; releasing saves the position
+- **Click** it to bring DeepSeek Harness to the front
+- **Hover** for 0.6 s to see a summary such as "2 sessions running"
+- **Right-click menu**: Back to DeepSeek Harness / Show again / Reset position / Close the traffic light
+- **Opacity**: `WindowOpacity` in `floating-window.cs` (`1.0` is fully opaque; `0.92` for the dark card, `0.97` for the light one)
 - **"Close the traffic light"**: closes the window; closing it from that menu is intentional and it stays closed
 - **Crash recovery**: if the window dies unexpectedly the Host relaunches it with exponential backoff (1 s, 2 s, 4 s, … capped at 30 s) and never gives up; a window that stays healthy for 30 seconds resets the backoff
-- The window is a compiled .NET exe: it appears in well under a second and stays around 35 MB
+- The window is a compiled .NET exe: it declares DPI awareness (so it is not bitmap-stretched on a scaled display), appears in well under a second and stays around 35 MB
 - The window closes itself when the Host exits, so no orphan window is left behind
 
 ## Configuration
@@ -66,7 +69,7 @@ Set `window: false` in the profile patch to keep only the in-window light:
 | `cordis.patch.yml` | The bundle insert row |
 | `locale/*.json` | Plugin title/description and light labels |
 
-The window talks to the Host through a `state.txt` file in a temporary directory (`running` / `waiting` / `done:<epoch-ms>` / `idle`); it also polls that file once a second as a fallback and exits when its parent process disappears.
+The window talks to the Host through a `state.txt` file in a temporary directory; the line is `state|runningCount|waitingCount` (for example `running|2|1`), with `:<epoch-ms>` appended when the state is `done` so the finish animation knows where to start. It also polls the file once a second as a fallback and exits when its parent process disappears.
 
 > After editing `floating-window.cs`, rebuild it with: `csc /nologo /target:winexe /codepage:65001 /optimize+ /out:floating-window.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll floating-window.cs`. The .NET Framework compiler that ships with Windows (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`) is enough; no SDK install is needed.
 >
@@ -75,4 +78,4 @@ The window talks to the Host through a `state.txt` file in a temporary directory
 ## Known limits
 
 - The floating window only starts on the **Windows desktop**; in the browser you get the in-window light only.
-- The window position is not remembered; a restart puts it back in the bottom-right corner.
+- The remembered position only makes sense on the same monitor; after unplugging a display the window falls back to the primary screen's corner.

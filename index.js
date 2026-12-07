@@ -35,18 +35,22 @@ export function apply(ctx, config) {
   if (config !== undefined && config !== null && config.window === false) return
 
   const stateFile = join(mkdtempSync(join(tmpdir(), 'dsh-traffic-light-')), 'state.txt')
-  let last = 'idle'
+  // The line is `state|runningCount|waitingCount`, with `:<epoch-ms>` appended
+  // when the state is `done` so the window knows when to start the finish glow.
+  let lastLine = ''
   let ready = true
-  function publish(state) {
-    if (state === last || !ready) return
-    last = state
+  function publish(state, running, waiting) {
+    if (!ready) return
+    const key = `${state}|${running}|${waiting}`
+    if (key === lastLine) return
+    lastLine = key
     try {
-      writeFileSync(stateFile, state === 'done' ? `done:${Date.now()}` : state)
+      writeFileSync(stateFile, state === 'done' ? `${key}:${Date.now()}` : key)
     } catch (error) {
       console.warn('completion-traffic-light: could not publish state', error)
     }
   }
-  writeFileSync(stateFile, 'idle')
+  writeFileSync(stateFile, 'idle|0|0')
 
   let child
   let disposed = false
@@ -96,26 +100,32 @@ export function apply(ctx, config) {
   const active = new Set()
   let started = false
   /**
-   * Whether any client still waits for an answer (AskUserQuestion or approval).
-   * The turn keeps running meanwhile, so this outranks the running state.
-   * @returns true while a pending remote request is unanswered.
+   * Count the Sessions whose clients still wait for an answer (AskUserQuestion
+   * or an approval). The turn keeps running meanwhile, so this outranks the
+   * running state.
+   * @returns how many live Sessions are waiting for the user.
    */
-  function hasPending() {
+  function countPending() {
     const gateway = ctx.get('typertGateway')
-    if (gateway === undefined || typeof gateway.getPendingRemoteEvents !== 'function') return false
+    if (gateway === undefined || typeof gateway.getPendingRemoteEvents !== 'function') return 0
     try {
       // Only a Session whose turn is still live can be waiting for the user; a
       // request left over from a closed or idle Session must not keep the light amber.
-      return gateway.getPendingRemoteEvents().some(entry =>
-        (entry.event === 'user-questions/request' || entry.event === 'approval/request') &&
-        active.has(entry.agentId))
+      let count = 0
+      for (const entry of gateway.getPendingRemoteEvents()) {
+        if ((entry.event === 'user-questions/request' || entry.event === 'approval/request') &&
+            active.has(entry.agentId)) count += 1
+      }
+      return count
     } catch (error) {
       console.warn('completion-traffic-light: could not read pending requests', error)
-      return false
+      return 0
     }
   }
   function sync() {
-    publish(hasPending() ? 'waiting' : active.size > 0 ? 'running' : (started ? 'done' : 'idle'))
+    const waiting = countPending()
+    const state = waiting > 0 ? 'waiting' : active.size > 0 ? 'running' : (started ? 'done' : 'idle')
+    publish(state, active.size, waiting)
   }
   const pendingTimer = setInterval(sync, 300)
   ctx.effect(() => () => clearInterval(pendingTimer))
