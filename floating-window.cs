@@ -82,8 +82,9 @@ static class Program
     static bool moved;
     static bool hover;
     static bool collapsed;
-    static int dragX;
-    static int dragY;
+    static Point dragOrigin;
+    static int dragOffsetX;
+    static int dragOffsetY;
     static int homeX = int.MinValue;
     static int homeY = int.MinValue;
     static int ticks;
@@ -197,7 +198,9 @@ static class Program
             hover = true;
             if (collapsed) SetCollapsed(false);
         };
-        picture.MouseLeave += (s, e) => { hover = false; moved = false; dragging = false; };
+        // Leaving the card only ends the hover state. A drag keeps running because
+        // the mouse is captured on press, so it must not reset moved/dragging.
+        picture.MouseLeave += (s, e) => { hover = false; };
         picture.DoubleClick += (s, e) => ActivateApp();
 
         ContextMenuStrip menu = new ContextMenuStrip();
@@ -290,25 +293,33 @@ static class Program
         if (e.Button != MouseButtons.Left) return;
         dragging = true;
         moved = false;
-        dragX = e.X;
-        dragY = e.Y;
+        dragOrigin = Cursor.Position;
+        dragOffsetX = form.Left - dragOrigin.X;
+        dragOffsetY = form.Top - dragOrigin.Y;
+        // Keep the move/up events coming even when the pointer runs past the edge
+        picture.Capture = true;
         Log("mouse down " + e.X + "," + e.Y);
     }
 
     static void OnMouseMove(object sender, MouseEventArgs e)
     {
         if (!dragging) return;
-        int dx = e.X - dragX;
-        int dy = e.Y - dragY;
-        if (Math.Abs(dx) + Math.Abs(dy) > ClickSlop) moved = true;
-        form.Left = form.Left + dx;
-        form.Top = form.Top + dy;
+        // Measure the drag in screen points: the card follows the pointer, so the
+        // coordinates inside the control stay almost constant while dragging.
+        Point now = Cursor.Position;
+        if (Math.Abs(now.X - dragOrigin.X) + Math.Abs(now.Y - dragOrigin.Y) > ClickSlop) moved = true;
+        form.Left = now.X + dragOffsetX;
+        form.Top = now.Y + dragOffsetY;
     }
 
     static void OnMouseUp(object sender, MouseEventArgs e)
     {
         if (e.Button != MouseButtons.Left) return;
+        // Capture release can deliver a second up event; only the press that is
+        // still in progress owns this one
+        if (!dragging) return;
         dragging = false;
+        picture.Capture = false;
         Log("mouse up " + e.X + "," + e.Y + " moved=" + moved);
         if (!moved)
         {
