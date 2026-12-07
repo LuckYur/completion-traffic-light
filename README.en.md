@@ -35,13 +35,13 @@ dsh plugin add github:LuckYur/completion-traffic-light
 ## Floating window (Windows desktop)
 
 - Sits in the **bottom-right corner**, always on top; once you drag it, it remembers where you put it (`%LOCALAPPDATA%\dsh-completion-traffic-light\window-pos.txt`) and falls back to the corner when that position is off-screen
-- **Follows the system light/dark theme**: a white card with dark text in light mode, the dark card in dark mode; switching themes repaints the window
+- **Custom background picture**: right-click "Choose background picture…" picks a PNG/JPG/BMP/GIF; the card background becomes that picture, scaled to cover and darkened (darker on the left) so the three lights and the label stay readable on any image; "Clear background picture" goes back to the gradient
 - **Collapses when idle**: with nothing running it shrinks to a 22 px strip on the right edge that only shows a status dot; hover expands it, and it collapses again 2.5 seconds after the pointer leaves; any running task expands it immediately
 - **Drag** it with the left mouse button; releasing saves the position
 - **Click** it to bring DeepSeek Harness to the front
 - **Hover** for 0.6 s to see a summary such as "2 sessions running"
-- **Right-click menu**: Back to DeepSeek Harness / Show again / Reset position / Close the traffic light
-- **Opacity**: `WindowOpacity` in `floating-window.cs` (`1.0` is fully opaque; `0.92` for the dark card, `0.97` for the light one)
+- **Right-click menu**: Back to DeepSeek Harness / Choose background picture… / Clear background picture / Show again / Reset position / Close the traffic light
+- **Opacity**: `WindowOpacity` in `floating-window.cs` (default `0.92`; `1.0` is fully opaque)
 - **"Close the traffic light"**: closes the window; closing it from that menu is intentional and it stays closed
 - **Crash recovery**: if the window dies unexpectedly the Host relaunches it with exponential backoff (1 s, 2 s, 4 s, … capped at 30 s) and never gives up; a window that stays healthy for 30 seconds resets the backoff
 - The window is a compiled .NET exe: it declares DPI awareness (so it is not bitmap-stretched on a scaled display), appears in well under a second and stays around 35 MB

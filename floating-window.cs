@@ -6,7 +6,6 @@ using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 static class Native
 {
@@ -59,8 +58,10 @@ static class Program
     static int highlightAlpha = 16;
     static int sweepAlpha = 60;
     static int dimLightAlpha = 58;
-    static double windowOpacity = 0.92;
-    static bool lightTheme;
+
+    /// <summary>User-chosen picture behind the card, and the file it was copied from.</summary>
+    static Bitmap background;
+    static string backgroundFile;
 
     static Form form;
     static BufferedPicture picture;
@@ -100,7 +101,6 @@ static class Program
     {
         string snapshotPath = null;
         string snapshotState = "running";
-        string snapshotTheme = null;
         double snapshotPhase = 0.15;
         for (int i = 0; i < args.Length - 1; i++)
         {
@@ -108,7 +108,6 @@ static class Program
             else if (args[i] == "-ParentPid") int.TryParse(args[i + 1], out parentPid);
             else if (args[i] == "-Snapshot") snapshotPath = args[i + 1];
             else if (args[i] == "-State") snapshotState = args[i + 1];
-            else if (args[i] == "-Theme") snapshotTheme = args[i + 1];
             else if (args[i] == "-Phase") double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out snapshotPhase);
         }
 
@@ -116,21 +115,18 @@ static class Program
         // which turns the rounded corners and the text into a blurry mess.
         try { Native.SetProcessDPIAware(); } catch { }
 
+        backgroundFile = BackgroundFile();
+        LoadBackground();
+
         if (!string.IsNullOrEmpty(snapshotPath))
         {
             current = snapshotState;
             animPhase = snapshotPhase;
-            if (snapshotTheme == "light") lightTheme = true;
-            else if (snapshotTheme == "dark") lightTheme = false;
-            else lightTheme = ReadLightTheme();
-            ApplyPalette();
             RenderSnapshot(snapshotPath, 3);
             return;
         }
 
         if (string.IsNullOrEmpty(stateFile)) return;
-        lightTheme = ReadLightTheme();
-        ApplyPalette();
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -148,7 +144,7 @@ static class Program
         form.TopMost = true;
         form.ShowInTaskbar = false;
         form.BackColor = cardBottom;
-        form.Opacity = windowOpacity;
+        form.Opacity = WindowOpacity;
         form.Width = ExpandedWidth;
         form.Height = WindowHeight;
 
@@ -193,6 +189,9 @@ static class Program
 
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add("回到 DeepSeek Harness", null, (s, e) => ActivateApp());
+        menu.Items.Add("选择背景图…", null, (s, e) => ChooseBackground());
+        menu.Items.Add("清除背景图", null, (s, e) => ClearBackground());
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("重新显示", null, (s, e) => Reload());
         menu.Items.Add("重置位置", null, (s, e) => ResetPosition());
         menu.Items.Add(new ToolStripSeparator());
@@ -343,17 +342,6 @@ static class Program
         {
             if (idleSince == 0) idleSince = now;
             if (!hover && !collapsed && now - idleSince > IdleCollapseDelay) SetCollapsed(true);
-        }
-
-        // The theme can change while the window stays open (light/dark switch)
-        bool light = ReadLightTheme();
-        if (light != lightTheme)
-        {
-            lightTheme = light;
-            ApplyPalette();
-            bgCache = null;
-            bgKey = string.Empty;
-            lastVisual = string.Empty;
         }
 
         UpdateTooltip();
@@ -612,61 +600,85 @@ static class Program
         }
     }
 
-    // ---- theme -----------------------------------------------------------
+    // ---- background picture ----------------------------------------------
 
-    static bool ReadLightTheme()
+    static string BackgroundFile()
     {
         try
         {
-            using (RegistryKey key = Registry.CurrentUser.OpenSubKey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"))
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "dsh-completion-traffic-light");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "background.img");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static void LoadBackground()
+    {
+        if (background != null)
+        {
+            background.Dispose();
+            background = null;
+        }
+        try
+        {
+            if (backgroundFile == null || !File.Exists(backgroundFile)) return;
+            // Read through a copy: Bitmap(path) keeps the file locked, so the next
+            // "choose background" would fail while the window is open.
+            byte[] bytes = File.ReadAllBytes(backgroundFile);
+            using (MemoryStream stream = new MemoryStream(bytes))
             {
-                if (key == null) return false;
-                object value = key.GetValue("AppsUseLightTheme");
-                if (value is int) return (int)value != 0;
+                background = new Bitmap(stream);
+            }
+        }
+        catch
+        {
+            background = null;
+        }
+    }
+
+    static void ChooseBackground()
+    {
+        try
+        {
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = "选择背景图";
+                dialog.Filter = "图片|*.png;*.jpg;*.jpeg;*.bmp;*.gif";
+                dialog.CheckFileExists = true;
+                if (dialog.ShowDialog() != DialogResult.OK) return;
+                File.Copy(dialog.FileName, backgroundFile, true);
+                LoadBackground();
+                RefreshBackground();
             }
         }
         catch
         {
         }
-        return false;
     }
 
-    static void ApplyPalette()
+    static void ClearBackground()
     {
-        if (lightTheme)
+        try
         {
-            cardTop = Color.FromArgb(255, 255, 255, 255);
-            cardBottom = Color.FromArgb(255, 236, 239, 246);
-            textColor = Color.FromArgb(245, 28, 34, 48);
-            edgeColor = Color.FromArgb(20, 0, 0, 0);
-            dimEdge = Color.FromArgb(36, 0, 0, 0);
-            shineColor = Color.FromArgb(200, 255, 255, 255);
-            highlightAlpha = 0;
-            sweepAlpha = 80;
-            dimLightAlpha = 82;
-            windowOpacity = 0.97;
+            if (backgroundFile != null && File.Exists(backgroundFile)) File.Delete(backgroundFile);
         }
-        else
+        catch
         {
-            cardTop = Color.FromArgb(255, 30, 35, 48);
-            cardBottom = Color.FromArgb(255, 13, 16, 23);
-            textColor = Color.FromArgb(245, 232, 236, 245);
-            edgeColor = Color.FromArgb(26, 255, 255, 255);
-            dimEdge = Color.FromArgb(46, 255, 255, 255);
-            shineColor = Color.FromArgb(140, 255, 255, 255);
-            highlightAlpha = 16;
-            sweepAlpha = 60;
-            dimLightAlpha = 58;
-            windowOpacity = WindowOpacity;
         }
-        if (form != null)
-        {
-            form.BackColor = cardBottom;
-            form.Opacity = windowOpacity;
-        }
-        if (picture != null) picture.BackColor = cardBottom;
+        LoadBackground();
+        RefreshBackground();
+    }
+
+    static void RefreshBackground()
+    {
         if (bgCache != null) { bgCache.Dispose(); bgCache = null; }
         bgKey = string.Empty;
+        lastVisual = string.Empty;
+        UpdateVisual();
     }
 
     // ---- state -----------------------------------------------------------
@@ -728,7 +740,7 @@ static class Program
         return "待命";
     }
 
-    /// <summary>Static card: vertical gradient, top highlight and a 1px inner edge.</summary>
+    /// <summary>Static card: the chosen picture (or a vertical gradient), highlight and 1px inner edge.</summary>
     static Bitmap NewBackground(int w, int h)
     {
         Bitmap bmp = new Bitmap(w, h);
@@ -745,19 +757,36 @@ static class Program
             cardPath.AddArc(0, h - r, r, r, 90, 90);
             cardPath.CloseFigure();
 
-            Rectangle rect = new Rectangle(0, 0, w, h);
-            using (LinearGradientBrush grad = new LinearGradientBrush(rect, cardTop, cardBottom, 90f))
+            g.SetClip(cardPath);
+            if (background != null)
             {
-                // Clip then fill: painting a small brush over the whole path leaves a seam
-                g.SetClip(cardPath);
-                g.FillRectangle(grad, 0, 0, w, h);
+                // Cover-fit: fill the card, crop the overflow, keep the aspect ratio
+                double scale = Math.Max((double)w / background.Width, (double)h / background.Height);
+                int dw = (int)Math.Ceiling(background.Width * scale);
+                int dh = (int)Math.Ceiling(background.Height * scale);
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(background, new Rectangle((w - dw) / 2, (h - dh) / 2, dw, dh));
+
+                // A dark veil keeps the three lights and the label legible on any picture:
+                // darker on the left where the lights sit, lighter towards the label
+                using (LinearGradientBrush veil = new LinearGradientBrush(new Rectangle(0, 0, Math.Max(2, w), Math.Max(2, h)), Color.FromArgb(190, 8, 11, 18), Color.FromArgb(120, 8, 11, 18), 0f))
+                    g.FillRectangle(veil, 0, 0, w, h);
+            }
+            else
+            {
+                Rectangle rect = new Rectangle(0, 0, w, h);
+                using (LinearGradientBrush grad = new LinearGradientBrush(rect, cardTop, cardBottom, 90f))
+                {
+                    // Clip then fill: painting a small brush over the whole path leaves a seam
+                    g.FillRectangle(grad, 0, 0, w, h);
+                }
             }
             int half = Math.Max(2, h / 2);
             if (highlightAlpha > 0)
             {
                 using (LinearGradientBrush hl = new LinearGradientBrush(new Rectangle(0, 0, w, half), Color.FromArgb(highlightAlpha, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90f))
                 {
-                    g.SetClip(cardPath);
                     g.FillRectangle(hl, 0, 0, w, half);
                 }
             }
@@ -772,9 +801,12 @@ static class Program
         const int radius = 7;
         if (!active)
         {
-            using (SolidBrush dim = new SolidBrush(Color.FromArgb(dimLightAlpha, color)))
+            // A picture behind the card needs a firmer eye than a plain gradient does
+            int fill = background != null ? 96 : dimLightAlpha;
+            int ring = background != null ? 84 : dimEdge.A;
+            using (SolidBrush dim = new SolidBrush(Color.FromArgb(fill, color)))
                 g.FillEllipse(dim, cx - radius, cy - radius, radius * 2, radius * 2);
-            using (Pen edge = new Pen(dimEdge, 1f))
+            using (Pen edge = new Pen(Color.FromArgb(ring, dimEdge)))
                 g.DrawEllipse(edge, cx - radius, cy - radius, radius * 2 - 1, radius * 2 - 1);
             return;
         }
@@ -925,7 +957,15 @@ static class Program
         if (state == "done" && now > flashUntil) labelAlpha = 150;
         using (Font font = new Font("Microsoft YaHei UI", 9f))
         using (SolidBrush brush = new SolidBrush(Color.FromArgb(labelAlpha, textColor)))
+        {
+            // A soft drop shadow keeps the label readable on a busy picture
+            if (background != null)
+            {
+                using (SolidBrush shadow = new SolidBrush(Color.FromArgb(labelAlpha * 3 / 4, 0, 0, 0)))
+                    g.DrawString(StateLabel(state), font, shadow, 95, 13);
+            }
             g.DrawString(StateLabel(state), font, brush, 94, 12);
+        }
 
         // Completion flash: the whole card glows green for a second
         if (justDone && cardPath != null)
